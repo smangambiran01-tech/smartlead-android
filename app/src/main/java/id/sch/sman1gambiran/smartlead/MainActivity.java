@@ -7,6 +7,11 @@ import android.content.ActivityNotFoundException;
 import android.content.ContentValues;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.hardware.biometrics.BiometricPrompt;
+import android.os.CancellationSignal;
+import android.security.keystore.KeyGenParameterSpec;
+import android.security.keystore.KeyPermanentlyInvalidatedException;
+import android.security.keystore.KeyProperties;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.net.ConnectivityManager;
@@ -63,6 +68,12 @@ import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.security.KeyPairGenerator;
+import java.security.KeyStore;
+import java.security.PrivateKey;
+import java.security.PublicKey;
+import java.security.Signature;
+import java.security.spec.ECGenParameterSpec;
 
 /**
  * SMART LEAD – aplikasi Android pembungkus Web App Google Apps Script.
@@ -376,13 +387,14 @@ public class MainActivity extends Activity {
                     if ("save".equals(t)) simpanFile(o.optString("name", "unduhan"), o.optString("mime", "application/octet-stream"), o.optString("b64", ""));
                     else if ("hello".equals(t)) {
                         lastProxy = replyProxy;
-                        JSONObject h = new JSONObject().put("t", "hello").put("scan", true).put("push", pushSiap()).put("ver", BuildConfig.VERSION_NAME + "." + BuildConfig.VERSION_CODE);
+                        JSONObject h = new JSONObject().put("t", "hello").put("scan", true).put("sidik", Build.VERSION.SDK_INT >= 28).put("push", pushSiap()).put("ver", BuildConfig.VERSION_NAME + "." + BuildConfig.VERSION_CODE);
                         if (pendingHalaman != null) { h.put("halaman", pendingHalaman); pendingHalaman = null; }
                         balas(replyProxy, h);
                     }
                     else if ("push".equals(t)) mintaPush(replyProxy);
                     else if ("update".equals(t)) cekPembaruan(true);
                     else if ("scan".equals(t)) pindaiQR(replyProxy);
+                    else if ("sidik".equals(t)) sidikJari(replyProxy, o.optString("op"), o.optString("tantang"), o.optString("alias"));
                 } catch (Exception e) {
                     Toast.makeText(this, "Perintah aplikasi gagal", Toast.LENGTH_SHORT).show();
                 }
@@ -635,6 +647,72 @@ public class MainActivity extends Activity {
         boolean terkirim = false;
         if (lastProxy != null) { try { lastProxy.postMessage(new JSONObject().put("t", "buka").put("halaman", h).toString()); terkirim = true; } catch (Exception ignored) { } }
         if (!terkirim) pendingHalaman = h;
+    }
+
+    // ===== Sidik jari presensi: kunci rahasia di Android Keystore yang hanya bisa dipakai setelah sidik jari cocok =====
+    // Sidik jari tidak pernah keluar dari HP. Server hanya menerima kunci publik (saat daftar) dan tanda tangan atas tantangan (saat presensi).
+    private void sidikBalas(JavaScriptReplyProxy rp, boolean ok, String err, String pub, String sig) {
+        try {
+            JSONObject o = new JSONObject().put("t", "sidik").put("ok", ok);
+            if (err != null) o.put("err", err);
+            if (pub != null) o.put("pub", pub);
+            if (sig != null) o.put("sig", sig);
+            balas(rp, o);
+        } catch (Exception ignored) { }
+    }
+    private static String b64u(byte[] b) { return Base64.encodeToString(b, Base64.NO_WRAP | Base64.NO_PADDING | Base64.URL_SAFE); }
+
+    private void sidikJari(JavaScriptReplyProxy rp, String op, String tantang, String aliasUser) {
+        if (Build.VERSION.SDK_INT < 28) { sidikBalas(rp, false, "Sidik jari butuh Android 9 atau lebih baru. Gunakan presensi wajah.", null, null); return; }
+        if (tantang == null || tantang.isEmpty()) { sidikBalas(rp, false, "Tantangan kosong", null, null); return; }
+        final String alias = "sl_sidik_" + (aliasUser == null ? "" : aliasUser.replaceAll("[^A-Za-z0-9._-]", ""));
+        try {
+            KeyStore ks = KeyStore.getInstance("AndroidKeyStore"); ks.load(null);
+            if ("daftar".equals(op)) {
+                if (ks.containsAlias(alias)) ks.deleteEntry(alias);
+                KeyGenParameterSpec.Builder b = new KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_SIGN)
+                        .setAlgorithmParameterSpec(new ECGenParameterSpec("secp256r1"))
+                        .setDigests(KeyProperties.DIGEST_SHA256)
+                        .setUserAuthenticationRequired(true)
+                        .setInvalidatedByBiometricEnrollment(true); // sidik jari baru ditambahkan di HP -> kunci batal, wajib daftar ulang
+                if (Build.VERSION.SDK_INT >= 30) b.setUserAuthenticationParameters(0, KeyProperties.AUTH_BIOMETRIC_STRONG);
+                KeyPairGenerator g = KeyPairGenerator.getInstance(KeyProperties.KEY_ALGORITHM_EC, "AndroidKeyStore");
+                g.initialize(b.build());
+                g.generateKeyPair();
+            } else if (!ks.containsAlias(alias)) {
+                sidikBalas(rp, false, "Sidik jari belum didaftarkan di HP ini. Hapus lalu daftarkan ulang di menu Presensi.", null, null); return;
+            }
+            PrivateKey pk = (PrivateKey) ks.getKey(alias, null);
+            final PublicKey pub = ks.getCertificate(alias).getPublicKey();
+            final Signature sig = Signature.getInstance("SHA256withECDSA");
+            try { sig.initSign(pk); }
+            catch (KeyPermanentlyInvalidatedException e) {
+                ks.deleteEntry(alias);
+                sidikBalas(rp, false, "Sidik jari di HP ini berubah (ada sidik jari baru). Daftarkan ulang sidik jari di menu Presensi.", null, null); return;
+            }
+            final CancellationSignal batal = new CancellationSignal();
+            BiometricPrompt bp = new BiometricPrompt.Builder(this)
+                    .setTitle("daftar".equals(op) ? "Daftarkan sidik jari" : "Presensi SMART LEAD")
+                    .setSubtitle("Tempelkan jempol pada sensor")
+                    .setNegativeButton("Batal", getMainExecutor(), (d, w) -> sidikBalas(rp, false, "Dibatalkan", null, null))
+                    .build();
+            bp.authenticate(new BiometricPrompt.CryptoObject(sig), batal, getMainExecutor(), new BiometricPrompt.AuthenticationCallback() {
+                @Override public void onAuthenticationSucceeded(BiometricPrompt.AuthenticationResult r) {
+                    try {
+                        Signature s2 = r.getCryptoObject().getSignature();
+                        s2.update(tantang.getBytes("UTF-8"));
+                        sidikBalas(rp, true, null, b64u(pub.getEncoded()), b64u(s2.sign()));
+                    } catch (Exception e) { sidikBalas(rp, false, "Gagal menandatangani: " + e.getMessage(), null, null); }
+                }
+                @Override public void onAuthenticationError(int code, CharSequence msg) {
+                    sidikBalas(rp, false, code == BiometricPrompt.BIOMETRIC_ERROR_NO_BIOMETRICS ? "Belum ada sidik jari di HP ini. Tambahkan di Setelan HP \u2192 Keamanan \u2192 Sidik jari." :
+                            code == BiometricPrompt.BIOMETRIC_ERROR_HW_NOT_PRESENT || code == BiometricPrompt.BIOMETRIC_ERROR_HW_UNAVAILABLE ? "HP ini tidak punya sensor sidik jari yang bisa dipakai." : String.valueOf(msg), null, null);
+                }
+            });
+        } catch (Exception e) {
+            String m = String.valueOf(e.getMessage());
+            sidikBalas(rp, false, m.contains("ecure lock screen") || m.contains("biometric") ? "Aktifkan kunci layar & tambahkan sidik jari di Setelan HP terlebih dahulu." : "Sidik jari tidak tersedia: " + m, null, null);
+        }
     }
 
     /** Menyimpan file kiriman halaman ke folder Download, lalu membukanya. */
